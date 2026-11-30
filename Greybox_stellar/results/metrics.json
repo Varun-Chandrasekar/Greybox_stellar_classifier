@@ -1,0 +1,20 @@
+{
+  "results": {
+    "white box (HR physics only)": {
+      "accuracy": 0.8955555555555555,
+      "macro_f1": 0.8257643133977745
+    },
+    "black box (CNN only)": {
+      "accuracy": 0.9548148148148148,
+      "macro_f1": 0.9281691165666103
+    },
+    "grey box (HR physics + CNN)": {
+      "accuracy": 0.945925925925926,
+      "macro_f1": 0.9218049652493636
+    },
+    "luminosity class from HR diagram": {
+      "accuracy": 0.9237037037037037
+    }
+  },
+  "alpha": 0.5998868346214294
+}

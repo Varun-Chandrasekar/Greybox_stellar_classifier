@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Run outputs: the script writes to outputs/ by default.
+# The reference figures and metrics in results/ are committed; trained models are not.
+outputs/
+*.pt
