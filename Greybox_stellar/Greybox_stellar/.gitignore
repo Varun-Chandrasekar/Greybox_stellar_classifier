@@ -15,3 +15,12 @@ Thumbs.db
 # The reference figures and metrics in results/ are committed; trained models are not.
 outputs/
 *.pt
+
+# Downloaded survey data and files built from it (can be large)
+sdss_data/
+sdss_stars.npz
+sdss_results/
+
+# Raw downloads kept locally; not used by the scripts
+GaiaSource_*.csv.gz
+star_classification.csv.zip

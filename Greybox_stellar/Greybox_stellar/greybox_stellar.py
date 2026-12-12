@@ -402,10 +402,14 @@ def prepare_datasets(data, cfg):
                       (["train"], ["validation", "val"], ["test"]))
     else:                                   # stratified random 70 / 15 / 15
         idx = np.arange(len(y))
+        counts = np.bincount(y)
+        strat = y if counts[counts > 0].min() >= 7 else None
+        if strat is None:
+            print("Some class has fewer than 7 stars: using an unstratified random split")
         tr, tmp = train_test_split(idx, test_size=cfg.val_frac + cfg.test_frac,
-                                   stratify=y, random_state=cfg.seed)
+                                   stratify=strat, random_state=cfg.seed)
         va, te = train_test_split(tmp, test_size=cfg.test_frac / (cfg.val_frac + cfg.test_frac),
-                                  stratify=y[tmp], random_state=cfg.seed)
+                                  stratify=None if strat is None else y[tmp], random_state=cfg.seed)
 
     mu, sd = feats[tr].mean(0), feats[tr].std(0) + 1e-8      # fit on TRAIN only
     feats = ((feats - mu) / sd).astype(np.float32)
@@ -646,6 +650,8 @@ def plot_spectra(data, out):
     wl, flux, y = data["wl"], data["flux"], data["y"]
     fig, ax = plt.subplots(figsize=(11, 6.5))
     for k, c in enumerate(SPECTRAL_CLASSES):
+        if not (y == k).any():                             # class absent from this data set
+            continue
         i = np.where(y == k)[0][0]
         off = (len(SPECTRAL_CLASSES) - 1 - k) * 1.1
         f = flux[i] / np.percentile(flux[i], 99)
@@ -784,7 +790,8 @@ def main():
     for name, r in results.items():
         print(f"{name:32s} accuracy {r['accuracy']:.3f}   macro-F1 {r['macro_f1']:.3f}")
     print("\nGrey-box classification report:")
-    print(classification_report(y[te], grey_pred, target_names=SPECTRAL_CLASSES, digits=3))
+    print(classification_report(y[te], grey_pred, labels=list(range(len(SPECTRAL_CLASSES))),
+                                target_names=SPECTRAL_CLASSES, digits=3, zero_division=0))
     if "lum_true" in data:                 # built-in stars: exact luminosity class known
         lum_ok = phys["lum_class"] == data["lum_true"]
     elif "star_type" in data:              # .npz star types: see STAR_TYPE_ALLOWED

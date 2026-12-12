@@ -1,8 +1,0 @@
-# Tested with Python 3.13, numpy 2.5, scipy 1.18, scikit-learn 1.9,
-# matplotlib 3.11, torch 2.15 and pandas 3.0.
-numpy
-scipy
-scikit-learn
-matplotlib>=3.5
-torch
-pandas   # only needed for --catalog

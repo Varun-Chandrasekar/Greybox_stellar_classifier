@@ -1,0 +1,10 @@
+# Tested with Python 3.13, numpy 2.5, scipy 1.18, scikit-learn 1.9,
+# matplotlib 3.11, torch 2.15, pandas 3.0, astropy 8.0 and astroquery 0.4.12.
+numpy
+scipy
+scikit-learn
+matplotlib>=3.5
+torch
+pandas       # needed for --catalog and the two converter scripts
+astropy      # needed for sdss_to_npz.py
+astroquery   # needed for sdss_to_npz.py download

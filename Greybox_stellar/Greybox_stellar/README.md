@@ -6,7 +6,7 @@ This project classifies stars into the Harvard spectral classes O, B, A, F, G, K
 
 The physics makes a first guess from the star's temperature, and the CNN learns how far to correct it. Fixed HR-diagram rules then add a luminosity class (I, III, V or white dwarf), giving labels such as `K III`.
 
-Everything lives in one script, `greybox_stellar.py`. It runs on a CPU; no GPU is needed.
+The classifier lives in one script, `greybox_stellar.py`, and runs on a CPU; no GPU is needed. Two helper scripts turn other data into its input format: `sdss_to_npz.py` for real survey stars and `convert_to_npz.py` for your own files.
 
 ## Quick start
 
@@ -23,6 +23,8 @@ Other ways to run it:
 python greybox_stellar.py                                          # stars simulated by the script itself
 python greybox_stellar.py --catalog stars.csv --spectra flux.npy   # your own photometry + spectra
 ```
+
+To train on real stars, see [Using real survey data](#using-real-survey-data).
 
 | Option | What it does |
 |---|---|
@@ -44,6 +46,8 @@ python greybox_stellar.py --catalog stars.csv --spectra flux.npy   # your own ph
 | `synthetic_stars.npz` | 9,000 synthetic stars: spectra, temperatures, luminosities, labels and a fixed train/validation/test split (33 MB) |
 | `synthetic_stars_catalogue.csv` | The same stars without spectra, one row per star, for browsing. It is not an input format for the script. |
 | `results/` | Figures and metrics from the quick-start run |
+| `sdss_to_npz.py` | Downloads real stars (SDSS spectra, Gaia temperatures and luminosities) and builds an `.npz` file |
+| `convert_to_npz.py` | Turns your own CSV of stars plus an array of spectra into an `.npz` file |
 | `requirements.txt` | Python packages needed |
 | `LICENSE` | MIT license |
 
@@ -73,8 +77,10 @@ When starting from photometry (`--catalog`) rather than temperature and luminosi
 | `lum` | (N,) | Luminosity, L/L☉ |
 | `spectral_class` | (N,) | 0–6 for O, B, A, F, G, K, M |
 | `wavelength` | (n_pix,) | Optional: wavelength in Å, used for plots |
-| `split` | (N,) | Optional: `train`, `validation` or `test`. Without it, the script makes a stratified 70/15/15 split. |
+| `split` | (N,) | Optional: `train`, `validation` or `test`. Without it, the script makes a 70/15/15 split that keeps class proportions, or a plain random one if a class has fewer than 7 stars. |
 | `star_type` | (N,) | Optional: 0–5, used only to score the luminosity rules (see below) |
+
+Any other arrays in the file are ignored.
 
 `synthetic_stars.npz` follows this format. Its spectra cover 3,800–9,200 Å in 1,024 pixels. Temperatures run from 1,066 to 76,921 K and luminosities from 5×10⁻⁶ to 1.3×10⁷ L☉. There are 1,500 stars of each star type; the split is 6,300 / 1,350 / 1,350.
 
@@ -90,6 +96,76 @@ The star types are scored against the luminosity rules like this:
 | 5 | Hypergiant | I |
 
 **CSV + spectra** (`--catalog` and `--spectra`): a CSV with one row per star and columns `spectral_class` (for example `G2V`; only the first letter is used), `bv` (B−V colour) and either `abs_mag` (absolute V magnitude) or `app_mag` and `parallax_mas`. An optional `ebv` column gives dust reddening from a dust map. The `.npy` file holds the spectra, one row per star, in the same order.
+
+## Using real survey data
+
+`sdss_to_npz.py` builds a training file from public surveys. Spectra and spectral types come from SDSS DR17, and temperatures and luminosities come from Gaia DR3. It needs an internet connection; the extra packages it uses (`astropy`, `astroquery`) are in `requirements.txt`.
+
+It works with these two releases only. SDSS releases from DR18 onwards name and store spectrum files differently. Older Gaia releases also won't work: DR1 has no temperatures or luminosities, and DR2 uses different column names.
+
+```bash
+python sdss_to_npz.py download --per-class 200 --folder sdss_data --out sdss_stars.npz
+python greybox_stellar.py --npz sdss_stars.npz --out sdss_results
+```
+
+Try `--per-class 50` first to check everything works before a larger download.
+
+The `download` step:
+1. Asks SDSS for up to 200 stellar spectra of each class (`--per-class`), with no redshift warnings and a median signal-to-noise above 10 (`--min-snr`).
+2. Matches them to Gaia DR3 within 2″ (`--radius`) and keeps the stars that have both a GSP-Phot temperature and a FLAME luminosity.
+3. Downloads their spectra into `sdss_data/spectra/` and writes `sdss_data/catalogue.csv`. If the download is interrupted, run the same command again: it reuses the saved star list and fetches only the missing files. Delete `catalogue.csv` to start a new selection.
+4. Shifts each spectrum to its rest frame and averages it onto one grid (3,850–9,150 Å, 1,024 pixels), using only pixels SDSS marks as good. It then writes the `.npz` file with a stratified 70/15/15 split.
+
+Spectra with more than 10% of the grid missing are left out, and so are classes with fewer than 10 stars. SDSS has very few O stars, so expect that class to drop out.
+
+### Data sources
+
+`download` fetches everything itself, so you only need these pages to look at the data or to collect it by hand.
+
+| What | Link | Notes |
+|---|---|---|
+| SDSS DR17 overview | [sdss4.org/dr17](https://www.sdss4.org/dr17/) | Start page for the release, with links to the tools below |
+| SDSS DR17 spectrum files | [data.sdss.org/sas/dr17](https://data.sdss.org/sas/dr17) | Where `sdss_to_npz.py` downloads from |
+| SDSS spectrum viewer | [dr17.sdss.org](https://dr17.sdss.org/) | Browse and download individual spectra |
+| SDSS CasJobs | [skyserver.sdss.org/casjobs](https://skyserver.sdss.org/casjobs/) | SQL queries for building a star list; choose DR17 as the context |
+| SDSS SkyServer | [skyserver.sdss.org/public](https://skyserver.sdss.org/public/) | Browser tools for the same catalogue |
+| SDSS file formats | [data.sdss.org/datamodel](https://data.sdss.org/datamodel/) | What's inside each `spec-*.fits` file |
+| Gaia Archive | [gea.esac.esa.int/archive](https://gea.esac.esa.int/archive/) | Where `sdss_to_npz.py` gets `teff_gspphot` and `lum_flame` |
+| Gaia DR3 overview | [cosmos.esa.int/web/gaia/dr3](https://www.cosmos.esa.int/web/gaia/dr3) | Release information and documentation |
+| Gaia bulk downloads | [cdn.gea.esac.esa.int/Gaia/gdr3](https://cdn.gea.esac.esa.int/Gaia/gdr3/) | Whole-table files, very large. Use the astrophysical parameters folder, not `gaia_source`. |
+
+### Collecting the data by hand
+
+To build the training file from data you download yourself:
+1. **Star list.** In CasJobs, with DR17 as the context, run this once per class letter (change `G` to `O`, `B`, `A`, `F`, `K` or `M`):
+
+    ```sql
+    SELECT TOP 200 s.plate, s.mjd, s.fiberID, s.run2d, s.ra, s.dec, s.z, s.subClass, s.snMedian
+    FROM SpecObj AS s
+    WHERE s.class = 'STAR' AND s.zWarning = 0 AND s.snMedian > 10
+      AND s.subClass LIKE 'G[0-9]%'
+    ```
+
+2. **Spectra.** Download each star's file from the DR17 spectrum files or the spectrum viewer into `sdss_data/spectra/`. Files are named `spec-PLATE-MJD-FIBER.fits`, for example `spec-0266-51602-0001.fits`.
+3. **Temperature and luminosity.** Look up each star by position in the Gaia Archive and take `teff_gspphot` and `lum_flame` from the `gaiadr3.astrophysical_parameters` table. `GAIA_ADQL` in `sdss_to_npz.py` is the exact matching query.
+4. **Catalogue.** Write `sdss_data/catalogue.csv`, one row per star, with columns `file` (the spectrum's file name), `subclass` (for example `G2`), `teff` (K), `lum` (L/L☉) and optionally `z` (redshift).
+5. **Build the file:**
+
+    ```bash
+    python sdss_to_npz.py convert --folder sdss_data --out sdss_stars.npz
+    ```
+
+### Things to know
+
+Labels and physics inputs are noisier here than in the synthetic file:
+- SDSS subclasses come from SDSS's automatic template fits, not from classification by eye.
+- Gaia GSP-Phot temperatures have known systematic offsets.
+
+If you publish results based on SDSS or Gaia data, include the acknowledgements they ask for: see [How to cite SDSS](https://www.sdss.org/collaboration/citing-sdss/) (DR17 is part of SDSS-IV) and the [Gaia credits page](https://www.cosmos.esa.int/web/gaia-users/credits).
+
+### Other data
+
+`convert_to_npz.py` turns a CSV of stars plus an `.npy` array of spectra into an `.npz` file. The CSV needs a spectral type, a temperature in K and a luminosity in L/L☉ for each star, and the spectra must all share one wavelength grid. Run `python convert_to_npz.py --help` for its options, including different column names and log luminosity.
 
 ## Results on `synthetic_stars.npz`
 
