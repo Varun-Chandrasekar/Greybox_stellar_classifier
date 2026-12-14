@@ -47,7 +47,7 @@ import pandas as pd
 
 CLASSES = "OBAFGKM"
 GRID = np.linspace(3850.0, 9150.0, 1024)        # rest-frame wavelength grid, Angstrom
-SAS = "https://data.sdss.org/sas/dr17/sdss/spectro/redux"
+SAS_ROOT = "https://data.sdss.org/sas/dr17"
 
 SDSS_SQL = """
 SELECT TOP {n} s.plate, s.mjd, s.fiberID, s.run2d, s.ra, s.dec, s.z, s.subClass, s.snMedian
@@ -79,20 +79,58 @@ def class_from_subclass(subclass):
 # -----------------------------------------------------------------------------
 # Step 1-3: download (needs internet access to SDSS and Gaia)
 # -----------------------------------------------------------------------------
-def query_sdss(per_class, min_snr):
+def readable(text, limit=400):
+    """Turn an HTML or text error reply into one short readable line."""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return (text[:limit] + " ...") if len(text) > limit else (text or "(empty reply)")
+
+
+def run_sdss_sql(sql, retries=2):
+    """Send one SQL query to SDSS SkyServer (DR17) and return a DataFrame.
+    SkyServer answers errors (for example a query that ran too long) with a message
+    or a web page instead of a table; that message is raised as RuntimeError."""
+    from astropy.table import Table
     from astroquery.sdss import SDSS
-    frames = []
+    problem = ""
+    for attempt in range(retries + 1):
+        try:
+            # cache=False: a cached error reply would otherwise come back on every re-run
+            text = SDSS.query_sql_async(sql, data_release=17, timeout=300, cache=False).text
+        except Exception as e:                                   # network trouble
+            problem = f"{type(e).__name__}: {e}"
+        else:
+            lines = [l for l in text.splitlines() if l.strip() and not l.startswith("#")]
+            if lines and lines[0].strip().lower().startswith("plate,"):
+                df = Table.read("\n".join(lines), format="ascii.csv").to_pandas()
+                df.columns = [c.lower() for c in df.columns]
+                return df
+            problem = readable(text)
+        if attempt < retries:
+            time.sleep(15 * (attempt + 1))
+    raise RuntimeError(problem)
+
+
+def query_sdss(per_class, min_snr):
+    frames, failed = [], {}
     for letter in CLASSES:
-        tbl = SDSS.query_sql(SDSS_SQL.format(n=per_class, min_snr=min_snr, letter=letter),
-                             data_release=17, timeout=180)
-        n = 0 if tbl is None else len(tbl)
-        print(f"  SDSS class {letter}: {n} spectra")
-        if n:
-            df = tbl.to_pandas()
-            df.columns = [c.lower() for c in df.columns]
+        try:
+            df = run_sdss_sql(SDSS_SQL.format(n=per_class, min_snr=min_snr, letter=letter))
+        except RuntimeError as e:
+            failed[letter] = str(e)
+            print(f"  SDSS class {letter}: no answer. SDSS said: {e}")
+            continue
+        print(f"  SDSS class {letter}: {len(df)} spectra")
+        if len(df):
             frames.append(df)
+    if failed and frames:
+        print(f"  Carrying on without class {', '.join(failed)}. Rare classes such as O can take SDSS\n"
+              f"  too long to search; run again later to retry them (delete catalogue.csv first).")
     if not frames:
-        sys.exit("SDSS returned no spectra.")
+        sys.exit("SDSS did not return any spectra. Its last message was:\n  "
+                 + (list(failed.values())[-1] if failed else "(no rows matched)")
+                 + "\nSDSS may be busy or down; try again later or with a smaller --per-class.")
     df = pd.concat(frames, ignore_index=True)
     df["run2d"] = df["run2d"].map(lambda v: v.decode() if isinstance(v, bytes) else str(v)).str.strip()
     df["subclass"] = df["subclass"].map(lambda v: v.decode() if isinstance(v, bytes) else str(v)).str.strip()
@@ -121,13 +159,21 @@ def match_gaia(df, radius_arcsec, workdir):
 
 
 def spectrum_urls(row):
-    """File name and candidate URLs: the small 'lite' file first, then the full file."""
+    """File name and candidate URLs, tried in order: the small 'lite' file first.
+    Layout from the SDSS DR17 bulk-download guide: SDSS-I/II and SEGUE spectra
+    (run2d 26, 103, 104) live under sdss/, BOSS and eBOSS spectra under eboss/.
+    The last BOSS entry is the path the astroquery package uses."""
     plate, mjd, fiber = int(row["plate"]), int(row["mjd"]), int(row["fiberid"])
     run2d = str(row["run2d"])
     name = f"spec-{plate:04d}-{mjd:05d}-{fiber:04d}.fits"
-    full = "spectra" if run2d in ("26", "103", "104") else "spectra/full"
-    return name, [f"{SAS}/{run2d}/spectra/lite/{plate:04d}/{name}",
-                  f"{SAS}/{run2d}/{full}/{plate:04d}/{name}"]
+    if run2d in ("26", "103", "104"):
+        bases = [f"{SAS_ROOT}/sdss/spectro/redux/{run2d}/spectra/lite",
+                 f"{SAS_ROOT}/sdss/spectro/redux/{run2d}/spectra"]
+    else:
+        bases = [f"{SAS_ROOT}/eboss/spectro/redux/{run2d}/spectra/lite",
+                 f"{SAS_ROOT}/eboss/spectro/redux/{run2d}/spectra/full",
+                 f"{SAS_ROOT}/sdss/spectro/redux/{run2d}/spectra/full"]
+    return name, [f"{base}/{plate:04d}/{name}" for base in bases]
 
 
 def download_spectra(df, spec_dir):
