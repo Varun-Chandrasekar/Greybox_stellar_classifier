@@ -13,7 +13,8 @@ Download everything and build the file (run this on your own computer):
      and saves the list as <folder>/sdss_spectra.csv.
   2. Matches them to Gaia DR3 by position and keeps stars that have a GSP-Phot
      temperature (teff_gspphot) and a FLAME luminosity (lum_flame). If Gaia
-     doesn't answer, running the command again starts here.
+     doesn't answer, running the command again starts here. With a Gaia account,
+     add --gaia-user NAME to sign in for the archive's higher limits.
   3. Downloads their spectra into <folder>/spectra/. Files already there are skipped,
      so an interrupted download can simply be run again.
   4. Writes <folder>/catalogue.csv and the .npz file.
@@ -58,14 +59,22 @@ WHERE s.class = 'STAR' AND s.zWarning = 0 AND s.snMedian > {min_snr}
   AND (s.subClass LIKE '{letter}[0-9]%' OR s.subClass = '{letter}')
 """
 
-GAIA_ADQL = """
-SELECT u.row_id, g.source_id, ap.teff_gspphot, ap.lum_flame,
-       DISTANCE(POINT('ICRS', u.ra, u.dec), POINT('ICRS', g.ra, g.dec)) AS sep_deg
+# Gaia in two light queries (one heavy query that also filtered on the parameters
+# table ran into the archive's time limit). First the positional match, written the
+# way the Gaia archive's ADQL guide recommends (explicit JOIN, uploaded table first
+# in DISTANCE); then temperature and luminosity looked up by Gaia source_id.
+GAIA_MATCH_ADQL = """
+SELECT u.row_id, g.source_id,
+       DISTANCE(POINT(u.ra, u.dec), POINT(g.ra, g.dec)) AS sep_deg
 FROM tap_upload.sdss AS u
 JOIN gaiadr3.gaia_source AS g
-  ON 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra, u.dec, {radius_deg}))
-JOIN gaiadr3.astrophysical_parameters AS ap ON ap.source_id = g.source_id
-WHERE ap.teff_gspphot IS NOT NULL AND ap.lum_flame IS NOT NULL
+  ON DISTANCE(POINT(u.ra, u.dec), POINT(g.ra, g.dec)) < {radius_deg}
+"""
+
+GAIA_PARAMS_ADQL = """
+SELECT i.source_id, ap.teff_gspphot, ap.lum_flame
+FROM tap_upload.ids AS i
+JOIN gaiadr3.astrophysical_parameters AS ap ON ap.source_id = i.source_id
 """
 
 
@@ -140,51 +149,82 @@ def query_sdss(per_class, min_snr):
     return df
 
 
-def match_gaia(df, radius_arcsec, workdir, chunk=300):
-    """Positional match to Gaia DR3; keeps the nearest source that has teff and lum.
-    Sends every star in one asynchronous job (tried twice). The Gaia archive answers
-    many problems with "Error 500", so if that job fails the stars are sent again in
-    smaller synchronous queries of `chunk` stars. If those fail too, Gaia's message is
-    raised as RuntimeError."""
+def gaia_query(query, columns, table, workdir, what, chunk=300):
+    """Run one ADQL query against an uploaded table, returned as a DataFrame.
+    Sends every row in one asynchronous job (tried twice). The Gaia archive answers
+    many problems with an HTTP error (500, or 408 when a job runs too long), so if
+    that job fails the rows are sent again in smaller synchronous queries of `chunk`
+    rows. If those fail too, Gaia's message is raised as RuntimeError."""
     from astropy.table import Table
     from astroquery.gaia import Gaia
-    query = GAIA_ADQL.format(radius_deg=radius_arcsec / 3600.0)
-    upload = os.path.join(workdir, "sdss_positions.xml")
-    ra, dec = df["ra"].to_numpy(float), df["dec"].to_numpy(float)
+    upload = os.path.join(workdir, f"gaia_upload_{table}.xml")
+    n = len(next(iter(columns.values())))
 
     def run(rows, use_async):
-        Table({"row_id": rows.astype(np.int32), "ra": ra[rows], "dec": dec[rows]}
-              ).write(upload, format="votable", overwrite=True)
+        Table({k: v[rows] for k, v in columns.items()}).write(upload, format="votable", overwrite=True)
         launch = Gaia.launch_job_async if use_async else Gaia.launch_job
-        job = launch(query, upload_resource=upload, upload_table_name="sdss")
+        job = launch(query, upload_resource=upload, upload_table_name=table)
         return job.get_results().to_pandas()
 
-    rows, res = np.arange(len(df)), None
+    rows, res = np.arange(n), None
     for attempt in range(2):
         try:
             res = run(rows, use_async=True)
             break
-        except Exception as e:                                   # Error 500, network trouble
-            print(f"  Gaia did not answer: {readable(f'{type(e).__name__}: {e}')}")
+        except Exception as e:                                   # Error 500/408, network trouble
+            print(f"  Gaia did not answer ({what}): {readable(f'{type(e).__name__}: {e}')}")
             if attempt == 0:
                 time.sleep(30)
     if res is None:
-        print(f"  Trying again in smaller queries of {chunk} stars ...")
+        print(f"  Trying again in smaller queries of {chunk} ...")
         parts = []
-        for start in range(0, len(rows), chunk):
+        for start in range(0, n, chunk):
             try:
                 parts.append(run(rows[start:start + chunk], use_async=False))
             except Exception as e:
                 raise RuntimeError(readable(f"{type(e).__name__}: {e}")) from None
         res = pd.concat(parts, ignore_index=True)
     res.columns = [c.lower() for c in res.columns]
-    res = res.sort_values("sep_deg").drop_duplicates("row_id")          # nearest match
+    return res
+
+
+def match_gaia(df, radius_arcsec, workdir, chunk=300):
+    """Positional match to Gaia DR3. Keeps each SDSS star's nearest Gaia source within
+    the radius, then keeps it only if Gaia has both a GSP-Phot temperature and a FLAME
+    luminosity for that source."""
+    pos = gaia_query(GAIA_MATCH_ADQL.format(radius_deg=radius_arcsec / 3600.0),
+                     {"row_id": np.arange(len(df), dtype=np.int32),
+                      "ra": df["ra"].to_numpy(float), "dec": df["dec"].to_numpy(float)},
+                     "sdss", workdir, "position match", chunk)
+    pos = pos.sort_values("sep_deg").drop_duplicates("row_id")            # nearest match
+    print(f"     {len(pos)} of {len(df)} stars have a Gaia source within {radius_arcsec:g} arcsec")
+    if pos.empty:
+        return df.iloc[:0].assign(source_id=[], teff=[], lum=[], sep_arcsec=[])
+    par = gaia_query(GAIA_PARAMS_ADQL,
+                     {"source_id": pos["source_id"].to_numpy(np.int64)},
+                     "ids", workdir, "temperatures and luminosities", chunk)
+    par = par.dropna(subset=["teff_gspphot", "lum_flame"]).drop_duplicates("source_id")
+    res = pos.merge(par, on="source_id")
     out = df.iloc[res["row_id"].to_numpy()].copy()
     out["source_id"] = res["source_id"].to_numpy()
     out["teff"] = res["teff_gspphot"].to_numpy(float)
     out["lum"] = res["lum_flame"].to_numpy(float)
     out["sep_arcsec"] = res["sep_deg"].to_numpy(float) * 3600.0
     return out.reset_index(drop=True)
+
+
+def gaia_login(user):
+    """Sign in to the Gaia archive (asks for the password), for its higher limits."""
+    from astroquery.gaia import Gaia
+    try:
+        Gaia.login(user=user)
+    except Exception as e:                                       # network trouble
+        print(f"  Gaia sign-in failed: {readable(str(e))}")
+    if getattr(Gaia, "_TapPlus__isLoggedIn", False):
+        print(f"     Signed in to the Gaia archive as {user}")
+    else:
+        print("     Gaia sign-in did not work (check the user name and password); "
+              "carrying on without signing in")
 
 
 def spectrum_urls(row):
@@ -344,6 +384,9 @@ def main():
                            help="minimum median S/N per pixel (default 10)")
             p.add_argument("--radius", type=float, default=2.0,
                            help="Gaia match radius in arcsec (default 2)")
+            p.add_argument("--gaia-user", metavar="NAME",
+                           help="your Gaia archive user name: signs in (asks for the password) "
+                                "for the higher limits registered users get")
     args = ap.parse_args()
 
     spec_dir = os.path.join(args.folder, "spectra")
@@ -365,12 +408,17 @@ def main():
                 cat = query_sdss(args.per_class, args.min_snr)
                 cat.to_csv(sdss_path, index=False)       # saved, so a Gaia failure doesn't repeat this
             print(f"2/4  Matching {len(cat)} stars to Gaia DR3 ...")
+            if args.gaia_user:
+                gaia_login(args.gaia_user)
             try:
                 cat = match_gaia(cat, args.radius, args.folder)
             except RuntimeError as e:
+                hint = ("" if args.gaia_user else
+                        "\nWith a Gaia account, add --gaia-user YOUR_NAME to sign in: registered "
+                        "users get longer time limits.")
                 sys.exit(f"The Gaia archive did not answer. Its last message was:\n  {e}\n"
                          f"The SDSS list is saved in {sdss_path}, so running the same command "
-                         f"again goes straight to the Gaia step.\nThe archive "
+                         f"again goes straight to the Gaia step.{hint}\nThe archive "
                          f"(https://gea.esac.esa.int/archive/) is sometimes busy or down for "
                          f"maintenance; try again later.")
             print(f"     {len(cat)} have a Gaia temperature and luminosity")
