@@ -111,12 +111,12 @@ python greybox_stellar.py --npz sdss_stars.npz --out sdss_results
 Try `--per-class 50` first to check everything works before a larger download.
 
 The `download` step:
-1. Asks SDSS for up to 200 stellar spectra of each class (`--per-class`), with no redshift warnings and a median signal-to-noise above 10 (`--min-snr`).
-2. Matches them to Gaia DR3 within 2″ (`--radius`) and keeps the stars that have both a GSP-Phot temperature and a FLAME luminosity.
-3. Downloads their spectra into `sdss_data/spectra/` and writes `sdss_data/catalogue.csv`. If the download is interrupted, run the same command again: it reuses the saved star list and fetches only the missing files. Delete `catalogue.csv` to start a new selection.
+1. Asks SDSS for up to 200 stellar spectra of each class (`--per-class`), with no redshift warnings and a median signal-to-noise above 10 (`--min-snr`). The list is saved straight away as `sdss_data/sdss_spectra.csv`.
+2. Matches them to Gaia DR3 within 2″ (`--radius`) and keeps the stars that have both a GSP-Phot temperature and a FLAME luminosity. If the Gaia Archive doesn't answer (it often reports problems as "Error 500"), the script retries, then tries smaller queries. If those fail too, it shows Gaia's message; run the same command later and it starts again from this step, without asking SDSS again.
+3. Downloads their spectra into `sdss_data/spectra/` and writes `sdss_data/catalogue.csv`. If the download is interrupted, run the same command again: it reuses the saved star list and fetches only the missing files. Delete `catalogue.csv` and `sdss_spectra.csv` to start a new selection.
 4. Shifts each spectrum to its rest frame and averages it onto one grid (3,850–9,150 Å, 1,024 pixels), using only pixels SDSS marks as good. It then writes the `.npz` file with a stratified 70/15/15 split.
 
-Spectra with more than 10% of the grid missing are left out, and so are classes with fewer than 10 stars. SDSS has very few O stars, so expect that class to drop out.
+Spectra with more than 10% of the grid missing are left out, and so are classes with fewer than 10 stars. SDSS has very few O stars, so expect that class to drop out. Searching for rare classes can also take longer than SDSS allows; if SDSS can't answer for a class, the script shows SDSS's message and carries on with the others.
 
 ### Data sources
 
@@ -146,7 +146,26 @@ To build the training file from data you download yourself:
       AND s.subClass LIKE 'G[0-9]%'
     ```
 
-2. **Spectra.** Download each star's file from the DR17 spectrum files or the spectrum viewer into `sdss_data/spectra/`. Files are named `spec-PLATE-MJD-FIBER.fits`, for example `spec-0266-51602-0001.fits`.
+2. **Spectra.** Files are named `spec-PLATE-MJD-FIBER.fits`, for example `spec-0266-51602-0001.fits`, and go in `sdss_data/spectra/`. For a few stars, download them from the spectrum viewer. For many, save the CasJobs result as `casjobs_result.csv`, turn it into a list of links, and download them with `wget`, following SDSS's [bulk-download guide](https://www.sdss4.org/dr17/data_access/bulk/):
+
+    ```python
+    import pandas as pd
+
+    cat = pd.read_csv("casjobs_result.csv", dtype={"run2d": str})
+    cat.columns = [c.lower() for c in cat.columns]
+    with open("urls.txt", "w") as f:
+        for r in cat.itertuples():
+            name = f"spec-{r.plate:04d}-{r.mjd:05d}-{r.fiberid:04d}.fits"
+            if r.run2d in ("26", "103", "104"):       # SDSS-I/II and SEGUE
+                base = f"https://data.sdss.org/sas/dr17/sdss/spectro/redux/{r.run2d}/spectra"
+            else:                                      # BOSS and eBOSS
+                base = f"https://data.sdss.org/sas/dr17/eboss/spectro/redux/{r.run2d}/spectra/lite"
+            f.write(f"{base}/{r.plate:04d}/{name}\n")
+    ```
+
+    ```bash
+    wget -nv -nd -P sdss_data/spectra -i urls.txt
+    ```
 3. **Temperature and luminosity.** Look up each star by position in the Gaia Archive and take `teff_gspphot` and `lum_flame` from the `gaiadr3.astrophysical_parameters` table. `GAIA_ADQL` in `sdss_to_npz.py` is the exact matching query.
 4. **Catalogue.** Write `sdss_data/catalogue.csv`, one row per star, with columns `file` (the spectrum's file name), `subclass` (for example `G2`), `teff` (K), `lum` (L/L☉) and optionally `z` (redshift).
 5. **Build the file:**
